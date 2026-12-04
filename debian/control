@@ -6,7 +6,6 @@ Build-Depends: debhelper-compat (= 12),
                dh-python,
                pybuild-plugin-pyproject,
                python3-dev,
-               python3-jwt,
                python3-requests,
                python3-setuptools,
                python3-truenas-api-client,
@@ -17,8 +16,7 @@ Testsuite: autopkgtest-pkg-python
 
 Package: python3-truenas-connect-utils
 Architecture: any
-Depends: python3-jwt,
-         python3-requests,
+Depends: python3-requests,
          python3-truenas-api-client,
          python3-truenas-crypto-utils,
          ${shlibs:Depends},
