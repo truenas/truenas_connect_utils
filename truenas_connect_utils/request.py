@@ -1,7 +1,7 @@
 import asyncio
 from typing import Any
 
-import aiohttp
+import requests
 from truenas_api_client import json
 
 
@@ -35,44 +35,43 @@ async def call(
 
     try:
         async with asyncio.timeout(timeout):
-            async with aiohttp.ClientSession(trust_env=True) as session:
-                req = await getattr(session, mode)(
-                    endpoint,
-                    data=json.dumps(payload) if payload is not None else payload,
-                    headers=headers,
-                )
-                # Capture locally first; only commit to `response` after the body
-                # is fully read. If the timeout fires mid-body, status_code stays
-                # None so callers see a transport failure (RETRY) rather than a
-                # bogus 2xx with empty body (which would otherwise classify as
-                # TERMINAL "token missing").
-                status = req.status
-                resp_headers = {k.title(): v for k, v in req.headers.items()}
-                body: Any = {}
-                parse_error: str | None = None
-                if get_response:
-                    if json_response:
-                        try:
-                            body = await req.json()
-                        except (aiohttp.ContentTypeError, ValueError):
-                            raw = await req.text()
-                            content_type = req.headers.get('Content-Type', '<missing>')
-                            parse_error = (
-                                f'expected JSON, got Content-Type {content_type!r}, body={raw[:500]!r}'
-                            )
-                            body = {}
-                    else:
-                        body = await req.text()
-                response['status_code'] = status
-                response['headers'] = resp_headers
-                response['response'] = body
-                if status >= 400:
-                    detail = parse_error if parse_error is not None else repr(body)
-                    response['error'] = f'HTTP {status}: {detail}'
-                elif parse_error is not None:
-                    response['error'] = f'HTTP {status}: {parse_error}'
-    except asyncio.TimeoutError:
+            # The asyncio timeout does not stop the worker thread. The requests timeout stops it.
+            req = await asyncio.to_thread(
+                requests.request, mode, endpoint,
+                data=json.dumps(payload) if payload is not None else payload,
+                headers=headers,
+                timeout=timeout,
+            )
+            # requests reads the full body before it returns. A timeout or a disconnect during the
+            # body read gives an exception, so status_code stays None and callers see a transport
+            # failure (RETRY). Callers must not see a 2xx with an empty body, because that is
+            # TERMINAL "token missing". Do not set stream=True here.
+            status = req.status_code
+            resp_headers = {k.title(): v for k, v in req.headers.items()}
+            body: Any = {}
+            parse_error: str | None = None
+            if get_response:
+                if json_response:
+                    try:
+                        body = req.json()
+                    except ValueError:
+                        content_type = req.headers.get('Content-Type', '<missing>')
+                        parse_error = (
+                            f'expected JSON, got Content-Type {content_type!r}, body={req.text[:500]!r}'
+                        )
+                        body = {}
+                else:
+                    body = req.text
+            response['status_code'] = status
+            response['headers'] = resp_headers
+            response['response'] = body
+            if status >= 400:
+                detail = parse_error if parse_error is not None else repr(body)
+                response['error'] = f'HTTP {status}: {detail}'
+            elif parse_error is not None:
+                response['error'] = f'HTTP {status}: {parse_error}'
+    except (asyncio.TimeoutError, requests.Timeout):
         response['error'] = f'Unable to connect with TNC in {timeout} seconds.'
-    except aiohttp.ClientConnectorError as e:
+    except requests.ConnectionError as e:
         response['error'] = f'Failed to connect to TNC: {e}'
     return response
