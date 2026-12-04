@@ -9,7 +9,6 @@ description = "TrueNAS Scale System TrueNAS Connect Utils"
 license = {text = "GNU3"}
 requires-python = ">=3.11"
 dependencies = [
-    "aiohttp",
     "cryptography",
     "josepy",
     "pyjwt",
