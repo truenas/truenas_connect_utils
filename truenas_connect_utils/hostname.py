@@ -1,5 +1,7 @@
 import logging
-from typing import Any
+from typing import Any, Literal
+
+from urllib3.util.retry import Retry
 
 from .config import get_account_id_and_system_id
 from .exceptions import CallError
@@ -18,19 +20,24 @@ def get_base_domain_from_hostnames(hostname_details: dict[str, Any]) -> str | No
     return None
 
 
-async def hostname_config(tnc_config: dict[str, Any]) -> dict[str, Any]:
+def hostname_config_error(error: str) -> dict[str, Any]:
+    return {
+        'error': error,
+        'tnc_configured': False,
+        'hostname_details': {},
+        'base_domain': None,
+        'hostname_configured': False,
+    }
+
+
+async def hostname_config(tnc_config: dict[str, Any], retries: Retry | Literal[False] = False) -> dict[str, Any]:
     creds = get_account_id_and_system_id(tnc_config)
     if not tnc_config['enabled'] or creds is None:
-        return {
-            'error': 'TrueNAS Connect is not enabled or not configured properly',
-            'tnc_configured': False,
-            'hostname_details': {},
-            'base_domain': None,
-            'hostname_configured': False,
-        }
+        return hostname_config_error('TrueNAS Connect is not enabled or not configured properly')
 
     resp = (await call(
         get_hostname_url(tnc_config).format(**creds), 'get', tnc_config=tnc_config, include_auth=True,
+        retries=retries,
     )) | {'base_domain': None}
     resp['hostname_details'] = resp.pop('response')
     resp['base_domain'] = get_base_domain_from_hostnames(resp['hostname_details'])
@@ -41,30 +48,32 @@ async def hostname_config(tnc_config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def register_update_ips(tnc_config: dict[str, Any], ips: list[str], create_wildcard: bool) -> dict[str, Any]:
+async def register_update_ips(
+    tnc_config: dict[str, Any], ips: list[str], create_wildcard: bool, retries: Retry | Literal[False] = False,
+) -> dict[str, Any]:
+    """
+    Register or update the IPs of the system's hostnames with TrueNAS Connect.
+
+    Returns:
+        dict: Response from TNC API with 'error', 'response', and 'status_code' keys
+    """
     logger.debug(
         'Updating TNC hostname configuration with %r ips and with create_wildcard %r value',
         ','.join(ips), create_wildcard
     )
-    config = await hostname_config(tnc_config)
-    if config['error']:
-        raise CallError(f'Failed to fetch TNC hostname configuration: {config["error"]}')
-
     creds = get_account_id_and_system_id(tnc_config)
-    if creds is None:
+    if not tnc_config['enabled'] or creds is None:
         raise CallError('TrueNAS Connect is not enabled or not configured properly')
 
-    resp = await call(
+    return await call(
         get_hostname_url(tnc_config).format(**creds), 'put', payload={'ips': ips, 'create_wildcards': create_wildcard},
-        tnc_config=tnc_config, include_auth=True,
+        tnc_config=tnc_config, include_auth=True, retries=retries,
     )
-    if resp['error']:
-        raise CallError(f'Failed to update TNC hostname configuration: {resp["error"]}')
-
-    return resp
 
 
-async def register_system_config(tnc_config: dict[str, Any], websocket_port: int) -> dict[str, Any]:
+async def register_system_config(
+    tnc_config: dict[str, Any], websocket_port: int, retries: Retry | Literal[False] = False,
+) -> dict[str, Any]:
     """
     Register or update system configuration including websocket port with TrueNAS Connect.
 
@@ -87,4 +96,5 @@ async def register_system_config(tnc_config: dict[str, Any], websocket_port: int
         payload={'port': websocket_port},
         tnc_config=tnc_config,
         include_auth=True,
+        retries=retries,
     )

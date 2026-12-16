@@ -1,11 +1,12 @@
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from josepy import JWKRSA
 from truenas_acme_utils.issue_cert import issue_certificate
+from urllib3.util.retry import Retry
 
 from .cert import get_hostnames_from_hostname_config, generate_csr
 from .config import get_account_id_and_system_id
@@ -19,7 +20,7 @@ from .urls import get_acme_config_url
 logger = logging.getLogger('truenas_connect')
 
 
-async def acme_config(tnc_config: dict[str, Any]) -> dict[str, Any]:
+async def acme_config(tnc_config: dict[str, Any], retries: Retry | Literal[False] = False) -> dict[str, Any]:
     creds = get_account_id_and_system_id(tnc_config)
     if not tnc_config['enabled'] or creds is None:
         return {
@@ -30,18 +31,18 @@ async def acme_config(tnc_config: dict[str, Any]) -> dict[str, Any]:
 
     resp = await call(
         get_acme_config_url(tnc_config).format(account_id=creds['account_id']), 'get',
-        tnc_config=tnc_config, include_auth=True,
+        tnc_config=tnc_config, include_auth=True, retries=retries,
     )
     resp['acme_details'] = resp.pop('response')
     if resp['error'] is None:
-        resp = await normalize_acme_config(resp)
+        resp = await normalize_acme_config(resp, retries)
 
     return resp | {
         'tnc_configured': True,
     }
 
 
-async def normalize_acme_config(config: dict[str, Any]) -> dict[str, Any]:
+async def normalize_acme_config(config: dict[str, Any], retries: Retry | Literal[False] = False) -> dict[str, Any]:
     acme_details = config.get('acme_details')
     if not isinstance(acme_details, dict):
         config['error'] = 'ACME config is not a dictionary'
@@ -64,7 +65,7 @@ async def normalize_acme_config(config: dict[str, Any]) -> dict[str, Any]:
         return config
 
     directory_url = endpoint if endpoint.startswith(('http://', 'https://')) else f'https://{endpoint}'
-    directory_resp = await call(directory_url, 'get')
+    directory_resp = await call(directory_url, 'get', retries=retries)
     if directory_resp['error']:
         config['error'] = f'Failed to fetch ACME directory: {directory_resp["error"]}'
         return config
@@ -102,13 +103,13 @@ async def normalize_acme_config(config: dict[str, Any]) -> dict[str, Any]:
 
 async def create_cert(
     tnc_config: dict[str, Any], hostname_details: dict[str, str], csr_details: dict[str, Any] | None = None,
-    cert_renewal_id: str | None = None,
+    cert_renewal_id: str | None = None, retries: Retry | Literal[False] = False,
 ) -> dict[str, Any]:
     base_domain = get_base_domain_from_hostnames(hostname_details)
     if base_domain is None:
         raise CallError('Failed to retrieve base domain for current account')
 
-    tnc_acme_config = await acme_config(tnc_config)
+    tnc_acme_config = await acme_config(tnc_config, retries)
     if tnc_acme_config['error']:
         raise CallError(f'Failed to fetch TN Connect ACME config: {tnc_acme_config["error"]}')
 
@@ -120,7 +121,9 @@ async def create_cert(
         logger.debug('Retrieved CSR of existing TNC certificate')
         csr, private_key = csr_details['csr'], csr_details['private_key']
 
-    authenticator_mapping = {f'DNS:{hostname}': TrueNASConnectAuthenticator(tnc_config) for hostname in hostnames}
+    authenticator_mapping = {
+        f'DNS:{hostname}': TrueNASConnectAuthenticator(tnc_config, retries) for hostname in hostnames
+    }
     logger.debug(
         'Initiating ACME order for hostnames: %s (directory: %s)',
         hostnames, tnc_acme_config['acme_details']['directory'],
