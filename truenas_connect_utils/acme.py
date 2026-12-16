@@ -35,14 +35,14 @@ async def acme_config(tnc_config: dict, retries: Retry | Literal[False] = False)
     )
     resp['acme_details'] = resp.pop('response')
     if resp['error'] is None:
-        resp = await normalize_acme_config(resp)
+        resp = await normalize_acme_config(resp, retries)
 
     return resp | {
         'tnc_configured': True,
     }
 
 
-async def normalize_acme_config(config: dict) -> dict:
+async def normalize_acme_config(config: dict, retries: Retry | Literal[False] = False) -> dict:
     acme_details = config.get('acme_details')
     if isinstance(acme_details, dict) is False:
         config['error'] = 'ACME config is not a dictionary'
@@ -65,7 +65,7 @@ async def normalize_acme_config(config: dict) -> dict:
         return config
 
     directory_url = endpoint if endpoint.startswith(('http://', 'https://')) else f'https://{endpoint}'
-    directory_resp = await call(directory_url, 'get')
+    directory_resp = await call(directory_url, 'get', retries=retries)
     if directory_resp['error']:
         config['error'] = f'Failed to fetch ACME directory: {directory_resp["error"]}'
         return config

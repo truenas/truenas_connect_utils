@@ -1,7 +1,8 @@
 import asyncio
 from typing import Any, Literal
 
-import urllib3
+import requests
+from requests.adapters import HTTPAdapter
 from truenas_api_client import json
 from urllib3.util.retry import Retry
 
@@ -12,20 +13,32 @@ def auth_headers(config: dict) -> dict:
     return {'Authorization': f'Bearer {config["jwt_token"]}'}
 
 
+def make_session(endpoint: str, retries: Retry | Literal[False]) -> requests.Session:
+    """Return a requests session that applies `retries` to requests for `endpoint`.
+    The policy must set raise_on_status=False, so an exhausted status retry returns the last response
+    with its status code and body instead of raising.
+    """
+    if retries is not False and retries.raise_on_status:
+        raise ValueError('retries must set raise_on_status=False')
+
+    session = requests.Session()
+    if retries is not False:
+        session.mount(endpoint, HTTPAdapter(max_retries=retries))
+    return session
+
+
 async def call(
     endpoint: str, mode: str, *, options: dict | None = None, payload: dict | None = None,
     headers: dict | None = None, json_response: bool = True, get_response: bool = True,
     tnc_config: dict | None = None, include_auth: bool = False, retries: Retry | Literal[False] = False,
 ) -> dict[str, Any]:
-    if retries is not False and retries.raise_on_status:
-        raise ValueError('retries must set raise_on_status=False')
-
+    session = make_session(endpoint, retries)
     options = options or {}
     timeout = options.get('timeout', 55)
     if retries is False:
         attempt_timeout = timeout
     else:
-        attempt_timeout = urllib3.Timeout(connect=5, read=10)
+        attempt_timeout = (5, timeout)
     response: dict[str, Any] = {
         'error': None,
         'response': {},
@@ -45,19 +58,18 @@ async def call(
 
     try:
         async with asyncio.timeout(timeout):
-            # The asyncio timeout does not stop the worker thread. The urllib3 timeout stops it.
+            # The asyncio timeout does not stop the worker thread. The requests timeout stops it.
             req = await asyncio.to_thread(
-                urllib3.request, mode.upper(), endpoint,
-                body=json.dumps(payload) if payload is not None else None,
+                session.request, mode, endpoint,
+                data=json.dumps(payload) if payload is not None else payload,
                 headers=headers,
                 timeout=attempt_timeout,
-                retries=retries,
             )
-        # urllib3 reads the full body before it returns. A timeout or a disconnect during the
+        # requests reads the full body before it returns. A timeout or a disconnect during the
         # body read gives an exception, so status_code stays None and callers see a transport
         # failure (RETRY). Callers must not see a 2xx with an empty body, because that is
-        # TERMINAL "token missing". Do not set preload_content=False here.
-        status = req.status
+        # TERMINAL "token missing". Do not set stream=True here.
+        status = req.status_code
         resp_headers = {k.title(): v for k, v in req.headers.items()}
         body: Any = {}
         parse_error: str | None = None
@@ -67,11 +79,10 @@ async def call(
                     body = req.json()
                 except ValueError:
                     content_type = req.headers.get('Content-Type', '<missing>')
-                    text = req.data.decode(errors='replace')
-                    parse_error = f'expected JSON, got Content-Type {content_type!r}, body={text[:500]!r}'
+                    parse_error = f'expected JSON, got Content-Type {content_type!r}, body={req.text[:500]!r}'
                     body = {}
             else:
-                body = req.data.decode(errors='replace')
+                body = req.text
         response['status_code'] = status
         response['headers'] = resp_headers
         response['response'] = body
@@ -82,17 +93,8 @@ async def call(
             response['error'] = f'HTTP {status}: {detail}'
         elif parse_error is not None:
             response['error'] = f'HTTP {status}: {parse_error}'
-    except urllib3.exceptions.NewConnectionError as e:
-        response['error'] = f'Failed to connect to TNC: {e}'
-    except urllib3.exceptions.MaxRetryError as e:
-        if isinstance(e.reason, urllib3.exceptions.NewConnectionError):
-            response['error'] = f'Failed to connect to TNC: {e.reason}'
-        elif isinstance(e.reason, urllib3.exceptions.TimeoutError):
-            response['error'] = f'Unable to connect with TNC in {timeout} seconds.'
-        else:
-            response['error'] = f'Failed to connect to TNC: {e.reason}'
-    except (asyncio.TimeoutError, urllib3.exceptions.TimeoutError):
+    except (asyncio.TimeoutError, requests.Timeout):
         response['error'] = f'Unable to connect with TNC in {timeout} seconds.'
-    except urllib3.exceptions.HTTPError as e:
+    except requests.ConnectionError as e:
         response['error'] = f'Failed to connect to TNC: {e}'
     return response
